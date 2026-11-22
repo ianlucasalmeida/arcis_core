@@ -1,5 +1,6 @@
 mod app;
 mod bus;
+mod etl;
 mod render;
 mod splash;
 mod theme;

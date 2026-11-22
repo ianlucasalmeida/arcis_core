@@ -1,4 +1,5 @@
-use crate::bus::messages::{AppCommand, AppResponse};
+use crate::bus::messages::{AppCommand, AppResponse, ContourSegment};
+use crate::etl::contours::{exportar_curvas_geojson, gerar_curvas_de_nivel};
 use crate::workers::analysis::{
     calcular_levantamento, construir_malha, exportar_relatorio, DatasetAtivo,
 };
@@ -33,6 +34,8 @@ pub fn iniciar_motor_assincrono(
                 .unwrap();
 
             let mut ultimo_dataset: Option<DatasetAtivo> = None;
+            let mut ultimas_curvas: Vec<ContourSegment> = Vec::new();
+            let mut ultimo_intervalo: f32 = 10.0;
 
             while let Ok(cmd) = rx_comandos.recv() {
                 let AppCommand::ProcessarTerminal(texto) = cmd;
@@ -51,10 +54,11 @@ pub fn iniciar_motor_assincrono(
                             ));
                             continue;
                         }
-                        if let Some(ds) =
-                            executar_geocodificacao_e_dem(&client, &query, &tx_respostas).await
+                        if let Some((ds, segs)) =
+                            executar_geocodificacao_e_dem(&client, &query, ultimo_intervalo, &tx_respostas).await
                         {
                             ultimo_dataset = Some(ds);
+                            ultimas_curvas = segs;
                         }
                     }
                     "DEM" => {
@@ -67,16 +71,18 @@ pub fn iniciar_motor_assincrono(
                         if let (Ok(lat), Ok(lon)) =
                             (partes[1].parse::<f64>(), partes[2].parse::<f64>())
                         {
-                            if let Some(ds) = baixar_dem_e_analisar(
+                            if let Some((ds, segs)) = baixar_dem_e_analisar(
                                 &client,
                                 lat,
                                 lon,
                                 &format!("DEM_{:.4}_{:.4}", lat, lon),
+                                ultimo_intervalo,
                                 &tx_respostas,
                             )
                             .await
                             {
                                 ultimo_dataset = Some(ds);
+                                ultimas_curvas = segs;
                             }
                         } else {
                             let _ = tx_respostas.send(AppResponse::Log(
@@ -85,17 +91,78 @@ pub fn iniciar_motor_assincrono(
                         }
                     }
                     "LOAD" => {
-                        if let Some(ds) = baixar_dem_e_analisar(
+                        if let Some((ds, segs)) = baixar_dem_e_analisar(
                             &client,
                             -8.1159,
                             -35.0154,
                             "Copernicus_DEM_Jaboatao.dem",
+                            ultimo_intervalo,
                             &tx_respostas,
                         )
                         .await
                         {
                             ultimo_dataset = Some(ds);
+                            ultimas_curvas = segs;
                         }
+                    }
+                    "CONTOUR" => {
+                        let intervalo = partes
+                            .get(1)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(10.0)
+                            .clamp(1.0, 200.0);
+                        ultimo_intervalo = intervalo;
+
+                        if let Some(ds) = &ultimo_dataset {
+                            let (segs, report) = gerar_curvas_de_nivel(ds, intervalo);
+                            let _ = tx_respostas.send(AppResponse::Log(format!(
+                                "[ETL:{}] Curvas geradas (equidistância {:.0}m): {} segmentos.",
+                                report.run_id,
+                                intervalo,
+                                segs.len()
+                            )));
+                            ultimas_curvas = segs.clone();
+                            let _ = tx_respostas.send(AppResponse::CurvasProntas {
+                                intervalo_m: intervalo,
+                                segmentos: segs,
+                                report,
+                            });
+                        } else {
+                            let _ = tx_respostas.send(AppResponse::Log(
+                                "[AVISO] Carregue um DEM primeiro (GEO/DEM/LOAD).".into(),
+                            ));
+                        }
+                    }
+                    "EXPORT_GEOJSON" => {
+                        if let Some(ds) = &ultimo_dataset {
+                            match exportar_curvas_geojson(&ds.nome, ultimo_intervalo, &ultimas_curvas) {
+                                Ok(msg) => {
+                                    let _ = tx_respostas
+                                        .send(AppResponse::Log(format!("[EXPORT] {}", msg)));
+                                }
+                                Err(e) => {
+                                    let _ = tx_respostas
+                                        .send(AppResponse::Log(format!("[ERRO] {}", e)));
+                                }
+                            }
+                        } else {
+                            let _ = tx_respostas.send(AppResponse::Log(
+                                "[AVISO] Nenhum dataset carregado para exportar GeoJSON.".into(),
+                            ));
+                        }
+                    }
+                    "CLIMA" | "ETL" => {
+                        let (lat, lon) = if partes.len() >= 3 {
+                            (
+                                partes[1].parse::<f64>().unwrap_or(-8.1159),
+                                partes[2].parse::<f64>().unwrap_or(-35.0154),
+                            )
+                        } else if let Some(ds) = &ultimo_dataset {
+                            (ds.lat_centro, ds.lon_centro)
+                        } else {
+                            (-8.1159, -35.0154)
+                        };
+                        crate::etl::executar_pipeline_clima(&client, lat, lon, &tx_respostas).await;
                     }
                     "SLOPE" | "ELEV" => {
                         let modo_slope = partes[0].eq_ignore_ascii_case("SLOPE");
@@ -146,7 +213,7 @@ pub fn iniciar_motor_assincrono(
                     }
                     _ => {
                         let _ = tx_respostas.send(AppResponse::Log(
-                            "[INFO] Comandos: GEO <local> | DEM <lat> <lon> | LOAD | SLOPE | ELEV | EXPORT".into(),
+                            "[INFO] Comandos: GEO <local> | DEM <lat> <lon> | CONTOUR <m> | EXPORT_GEOJSON | CLIMA | SLOPE | ELEV | EXPORT".into(),
                         ));
                     }
                 }
@@ -154,11 +221,13 @@ pub fn iniciar_motor_assincrono(
         });
     });
 }
+
 async fn executar_geocodificacao_e_dem(
     client: &Client,
     query: &str,
+    intervalo_curvas: f32,
     tx: &Sender<AppResponse>,
-) -> Option<DatasetAtivo> {
+) -> Option<(DatasetAtivo, Vec<ContourSegment>)> {
     let _ = tx.send(AppResponse::Log(format!(
         "[GEO] Consultando Nominatim para '{}'...",
         query
@@ -181,7 +250,7 @@ async fn executar_geocodificacao_e_dem(
                 )));
 
                 let nome_camada = format!("DEM_{}.tif", query.replace(' ', "_"));
-                baixar_dem_e_analisar(client, lat, lon, &nome_camada, tx).await
+                baixar_dem_e_analisar(client, lat, lon, &nome_camada, intervalo_curvas, tx).await
             }
             Ok(_) => {
                 let _ = tx.send(AppResponse::Log(
@@ -206,8 +275,9 @@ async fn baixar_dem_e_analisar(
     lat_centro: f64,
     lon_centro: f64,
     nome_camada: &str,
+    intervalo_curvas: f32,
     tx: &Sender<AppResponse>,
-) -> Option<DatasetAtivo> {
+) -> Option<(DatasetAtivo, Vec<ContourSegment>)> {
     let _ = tx.send(AppResponse::Log(format!(
         "[DEM] Coletando grade 10x10 (Copernicus 90m) em {:.4}, {:.4}...",
         lat_centro, lon_centro
@@ -264,7 +334,18 @@ async fn baixar_dem_e_analisar(
                     metrics,
                 });
 
-                Some(ds)
+                // Gera automaticamente as curvas de nível (Marching Squares)
+                let (segs, report) = gerar_curvas_de_nivel(&ds, intervalo_curvas);
+                let _ = tx.send(AppResponse::CurvasProntas {
+                    intervalo_m: intervalo_curvas,
+                    segmentos: segs.clone(),
+                    report,
+                });
+
+                // Dispara o mosaico 3x3 de satélite/OSM para o viewport 2D
+                baixar_mapa_satelite(client, lat_centro, lon_centro, 15, tx).await;
+
+                Some((ds, segs))
             }
             Ok(_) => {
                 let _ = tx.send(AppResponse::Log(
@@ -292,8 +373,8 @@ async fn baixar_mapa_satelite(
     tx: &Sender<AppResponse>,
 ) {
     let _ = tx.send(AppResponse::Log(format!(
-        "[SAT] Baixando mosaico 3x3 (Esri World Imagery, zoom {})...",
-        zoom
+        "[SAT] Baixando mosaico 3x3 (zoom {}) em {:.4}, {:.4}...",
+        zoom, lat, lon
     )));
 
     let n = 2.0_f64.powi(zoom as i32);
@@ -307,19 +388,49 @@ async fn baixar_mapa_satelite(
     let width = 256 * 3;
     let height = 256 * 3;
     let mut rgba = vec![24u8; (width * height * 4) as usize];
+    let mut ok_tiles = 0u32;
 
     for dy in 0..3 {
         for dx in 0..3 {
             let tx_i = tile_x0 + dx;
             let ty_i = tile_y0 + dy;
-            let url = format!(
-                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}",
-                zoom, ty_i, tx_i
-            );
 
-            if let Ok(resp) = client.get(&url).send().await {
-                if let Ok(bytes) = resp.bytes().await {
-                    if let Ok(img) = image::load_from_memory(&bytes) {
+            let urls = [
+                format!(
+                    "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}",
+                    zoom, ty_i, tx_i
+                ),
+                format!(
+                    "https://tile.openstreetmap.org/{}/{}/{}.png",
+                    zoom, tx_i, ty_i
+                ),
+            ];
+
+            let mut tile_bytes = None;
+            for url in &urls {
+                match client.get(url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(b) = resp.bytes().await {
+                            tile_bytes = Some(b);
+                            break;
+                        }
+                    }
+                    Ok(resp) => {
+                        let _ = tx.send(AppResponse::Log(format!(
+                            "[SAT] HTTP {} em {}",
+                            resp.status(),
+                            url
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppResponse::Log(format!("[SAT] Erro rede: {}", e)));
+                    }
+                }
+            }
+
+            if let Some(bytes) = tile_bytes {
+                match image::load_from_memory(&bytes) {
+                    Ok(img) => {
                         let tile_rgba = img.to_rgba8();
                         for py in 0..256u32 {
                             for px in 0..256u32 {
@@ -330,21 +441,32 @@ async fn baixar_mapa_satelite(
                                 rgba[idx..idx + 4].copy_from_slice(&p.0);
                             }
                         }
+                        ok_tiles += 1;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppResponse::Log(format!("[SAT] Decode falhou: {}", e)));
                     }
                 }
             }
         }
     }
 
-    let _ = tx.send(AppResponse::MapaSatelitePronto {
-        zoom,
-        tile_x0,
-        tile_y0,
-        width,
-        height,
-        rgba,
-    });
-    let _ = tx.send(AppResponse::Log(
-        "[SAT] Mosaico de satélite pronto. Clique no mapa para demarcar e analisar.".into(),
-    ));
+    if ok_tiles > 0 {
+        let _ = tx.send(AppResponse::MapaSatelitePronto {
+            zoom,
+            tile_x0,
+            tile_y0,
+            width,
+            height,
+            rgba,
+        });
+        let _ = tx.send(AppResponse::Log(format!(
+            "[SAT] Mosaico pronto ({}/9 tiles). Clique no mapa para coletar ponto e analisar.",
+            ok_tiles
+        )));
+    } else {
+        let _ = tx.send(AppResponse::Log(
+            "[SAT] Falha ao baixar tiles de satélite/OSM. Verifique a conexão.".into(),
+        ));
+    }
 }

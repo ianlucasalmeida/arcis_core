@@ -1,1 +1,15 @@
-/target
+# Compilação Rust
+/target/
+
+# Resultados e exportações geradas em execução
+/exports/
+*.geojson
+*.csv
+*.dem
+*.tif
+*.las
+*.laz
+
+# Arquivos temporários de editor/SO
+.DS_Store
+*.swp
