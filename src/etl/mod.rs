@@ -1,4 +1,5 @@
 pub mod contours;
+pub mod stats;
 
 use crate::bus::messages::{AppResponse, ClimateSnapshot, EtlRunReport, QualityViolation};
 use reqwest::Client;
